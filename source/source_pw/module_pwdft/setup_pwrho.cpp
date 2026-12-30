@@ -1,7 +1,48 @@
 #include "source_pw/module_pwdft/setup_pwrho.h"
 #include "source_base/parallel_comm.h"           // use POOL_WORLD
+#include "source_base/parallel_common.h"
 #include "source_basis/module_pw/pw_basis_big.h" // use PW_Basis_Big
 #include "source_io/module_output/print_info.h"  // use print_rhofft
+#include "spatial_tiles.h"
+#include <algorithm>
+
+namespace
+{
+void plan_tiles(ModulePW::PW_Basis_Big &grid, const UnitCell &cell, const Input_para &input)
+{
+    // The FFT mesh is fixed. Only regroup complete, divisible tiles.
+    if (input.bx || input.by || input.bz || input.basis_type != "lcao" || cell.ntype <= 0)
+    {
+        return;
+    }
+    double radius = cell.atoms[0].Rcut;
+    for (int i = 1; i < cell.ntype; ++i)
+    {
+        radius = std::min(radius, cell.atoms[i].Rcut);
+    }
+    const bool split = pw::spatial::needs_split(grid.nz, grid.bz, grid.poolnproc);
+    if (!(radius > 0.0) && !split)
+    {
+        return;
+    }
+    const pw::spatial::Shape mesh = {{grid.nx, grid.ny, grid.nz}};
+    const pw::spatial::Shape original = {{grid.bx, grid.by, grid.bz}};
+    const double factor = radius > 0.0 ? cell.lat0 / (2.0 * radius) : 1.0;
+    const std::array<double, 3> scale = {{
+        factor * cell.a1.norm() / grid.nx,
+        factor * cell.a2.norm() / grid.ny,
+        factor * cell.a3.norm() / grid.nz,
+    }};
+    pw::spatial::Shape b = pw::spatial::choose(mesh, original, grid.poolnproc, scale);
+#ifdef __MPI
+    Parallel_Common::bcast_int(b.data(), 3);
+#endif
+    grid.setbxyz(b[0], b[1], b[2]);
+    grid.nbx = grid.nx / grid.bx;
+    grid.nby = grid.ny / grid.by;
+    grid.nbz = grid.nz / grid.bz;
+}
+} // namespace
 
 void pw::setup_pwrho(
     UnitCell &ucell,                 // unitcell
@@ -92,6 +133,10 @@ void pw::setup_pwrho(
         pw_rho->initgrids(inp.ref_cell_factor * ucell.lat0, ucell.latvec, inp.nx, inp.ny, inp.nz);
     }
 
+    if (!double_grid)
+    {
+        plan_tiles(*pw_big, ucell, inp);
+    }
     pw_rho->initparameters(false, 4.0 * inp.ecutwfc);
     pw_rho->fft_bundle.initfftmode(inp.fft_mode);
     pw_rho->setuptransform();
@@ -118,6 +163,7 @@ void pw::setup_pwrho(
         {
             pw_rhod->initgrids(inp.ref_cell_factor * ucell.lat0, ucell.latvec, inp.ndx, inp.ndy, inp.ndz);
         }
+        plan_tiles(*pw_big, ucell, inp);
         pw_rhod->initparameters(false, inp.ecutrho);
         pw_rhod->fft_bundle.initfftmode(inp.fft_mode);
         pw_rhod_sup->setuptransform(pw_rho);

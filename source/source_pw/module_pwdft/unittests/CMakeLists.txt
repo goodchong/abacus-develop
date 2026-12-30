@@ -265,3 +265,9 @@ addtest(
   SOURCES test_elecond.cpp)
 set_tests_properties(MODULE_PW_elecond PROPERTIES ENVIRONMENT
                                                   "OMP_NUM_THREADS=1")
+
+addtest(
+  TARGET MODULE_PW_spatial_tiles
+  SOURCES test_spatial_tiles.cpp)
+set_tests_properties(MODULE_PW_spatial_tiles PROPERTIES ENVIRONMENT
+                                                        "OMP_NUM_THREADS=1")
