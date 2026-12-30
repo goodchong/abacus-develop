@@ -2,6 +2,7 @@
 #include "gint_common.h"
 #include "gint_helper.h"
 #include "phi_operator.h"
+#include "scalar_grid.h"
 #include "source_base/global_function.h"
 #include "source_hamilt/module_hcontainer/hcontainer.h"
 
@@ -12,7 +13,11 @@ void Gint_vl_nspin4::cal_gint()
     ModuleBase::TITLE("Gint", "cal_gint_vl");
     ModuleBase::timer::start("Gint", "cal_gint_vl");
     init_hr_gint_();
-    cal_hr_gint_();
+    const ScalarGrid *plan = gint_info_->scalar_grid(hr_gint_part_.front());
+    if (!plan || !plan->potential(vr_eff_.data(), dr3_, hr_gint_part_.data(), nspin_))
+    {
+        cal_hr_gint_();
+    }
     merge_hr_part_to_hR(hr_gint_part_, hR_, *gint_info_);
     ModuleBase::timer::end("Gint", "cal_gint_vl");
 }

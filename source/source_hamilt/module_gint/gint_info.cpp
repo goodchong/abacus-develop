@@ -1,12 +1,17 @@
 #include "gint_info.h"
 #include "gint_type.h"
+#include "grid_support.h"
+#include "scalar_grid.h"
 #include "source_base/memory_recorder.h"
 #include "source_base/timer.h"
 #include "source_cell/cal_nelec_nband.h"
 #include <cassert>
 #include <cmath>
+#include <exception>
 #include <map>
+#include <new>
 #include <ostream>
+#include <utility>
 
 namespace ModuleGint
 {
@@ -77,86 +82,170 @@ GintInfo::~GintInfo()
     ModuleBase::Memory::record("GintInfo::ijr_info_", -(long long)(sizeof(int) * ijr_info_.size()), true);
 }
 
+void GintInfo::enable_scalar_grid()
+{
+    plan_pending_ = !use_gpu_ && !gamma_only_;
+}
+
+const ScalarGrid *GintInfo::scalar_grid(const HContainer<double> &bank)
+{
+    // A mixed-precision controller may switch between calls. Reuse the
+    // immutable geometry only when this particular contraction is fp64.
+    if (exec_precision_ != GintPrecision::fp64 || (!scalar_ && !plan_pending_))
+    {
+        return nullptr;
+    }
+    if (bank.is_gamma_only() || !bank.get_wrapper() || bank.get_ijr_info() != ijr_info_)
+    {
+        return nullptr;
+    }
+    if (plan_pending_)
+    {
+        plan_pending_ = false;
+        scalar_ = ScalarGrid::build(*this, bank);
+    }
+    return scalar_.get();
+}
+
+void GintInfo::locate_atom_(
+    const int type_idx,
+    const int atom_idx,
+    const int global_iat,
+    const Atom &atom,
+    const Numerical_Orbital *orb,
+    const Vec3i &ext_bgrid,
+    std::vector<std::pair<int, const GintAtom *>> *hits)
+{
+    Vec3d fraction;
+    fraction.x = atom.taud[atom_idx].x * unitcell_info_->get_nbx();
+    fraction.y = atom.taud[atom_idx].y * unitcell_info_->get_nby();
+    fraction.z = atom.taud[atom_idx].z * unitcell_info_->get_nbz();
+    const Vec3i atom_bgrid_idx(
+        static_cast<int>(fraction.x), static_cast<int>(fraction.y), static_cast<int>(fraction.z));
+    const Vec3d delta(fraction.x - atom_bgrid_idx.x, fraction.y - atom_bgrid_idx.y, fraction.z - atom_bgrid_idx.z);
+    const Vec3d tau_in_biggrid = biggrid_info_->get_cartesian_coord(delta);
+
+    const Vec3i ucell_idx_atom = unitcell_info_->get_unitcell_idx(atom_bgrid_idx);
+    std::map<ModuleBase::Vector3<int>, ModuleGint::GintAtom> &r_to_atom = atoms_[global_iat];
+
+    for (int bgrid_x = atom_bgrid_idx.x - ext_bgrid.x; bgrid_x <= atom_bgrid_idx.x + ext_bgrid.x; bgrid_x++)
+    {
+        for (int bgrid_y = atom_bgrid_idx.y - ext_bgrid.y; bgrid_y <= atom_bgrid_idx.y + ext_bgrid.y; bgrid_y++)
+        {
+            for (int bgrid_z = atom_bgrid_idx.z - ext_bgrid.z; bgrid_z <= atom_bgrid_idx.z + ext_bgrid.z; bgrid_z++)
+            {
+                const Vec3i ext_bgrid_idx(bgrid_x, bgrid_y, bgrid_z);
+                const Vec3i norm_bgrid_idx = unitcell_info_->map_ext_idx_to_ucell(ext_bgrid_idx);
+                if (localcell_info_->is_bgrid_in_lcell(norm_bgrid_idx) == false)
+                {
+                    continue;
+                }
+                const int bgrid_local_idx = localcell_info_->get_bgrid_local_idx_1D(norm_bgrid_idx);
+                const Vec3i ucell_idx_bgrid = unitcell_info_->get_unitcell_idx(ext_bgrid_idx);
+
+                // Folding the grid into cell zero shifts the atom image by the same lattice translation.
+                const Vec3i ucell_idx_rel = ucell_idx_atom - ucell_idx_bgrid;
+                std::map<ModuleBase::Vector3<int>, ModuleGint::GintAtom>::iterator it = r_to_atom.find(ucell_idx_rel);
+                if (it == r_to_atom.end())
+                {
+                    Vec3i ext_atom_bgrid_idx(
+                        atom_bgrid_idx.x - ucell_idx_bgrid.x * unitcell_info_->get_nbx(),
+                        atom_bgrid_idx.y - ucell_idx_bgrid.y * unitcell_info_->get_nby(),
+                        atom_bgrid_idx.z - ucell_idx_bgrid.z * unitcell_info_->get_nbz());
+                    assert(unitcell_info_->get_unitcell_idx(ext_atom_bgrid_idx) == ucell_idx_rel);
+                    it = r_to_atom
+                             .insert(std::make_pair(
+                                 ucell_idx_rel,
+                                 GintAtom(
+                                     &atom, type_idx, atom_idx, global_iat, ext_atom_bgrid_idx, ucell_idx_rel,
+                                     tau_in_biggrid, orb, ucell_)))
+                             .first;
+                }
+                if (biggrids_[bgrid_local_idx]->is_atom_on_bgrid(&it->second))
+                {
+                    if (hits)
+                    {
+                        hits->emplace_back(bgrid_local_idx, &it->second);
+                    }
+                    else
+                    {
+                        biggrids_[bgrid_local_idx]->add_atom(&it->second);
+                        is_atom_in_proc_[global_iat] = true;
+                    }
+                }
+            }
+        }
+    }
+}
+
 void GintInfo::init_atoms_(int ntype, const Atom *atoms, const Numerical_Orbital *Phi)
 {
     ModuleBase::timer::start("GintInfo", "init_atoms");
-    int iat = 0;
+    int first = 0;
     is_atom_in_proc_.resize(ucell_->nat, false);
     atoms_.resize(ucell_->nat);
     orbs_.resize(ntype);
 
-    // TODO: USE OPENMP TO PARALLELIZE THIS LOOP
+    using Hits = std::vector<std::pair<int, const GintAtom *>>;
+#ifdef _OPENMP
+    const bool threaded = !use_gpu_;
+#endif
     for (int i = 0; i < ntype; i++)
     {
-        const Atom& atom = atoms[i];
+        const Atom &atom = atoms[i];
         orbs_[i] = Phi[i];
-        const Numerical_Orbital* orb = &orbs_[i];
+        const Numerical_Orbital *orb = &orbs_[i];
 
         // rcut extends to the maximum big grids in x, y, z directions
-        Vec3i ext_bgrid = biggrid_info_->max_ext_bgrid_num(atom.Rcut);
-
-        for (int j = 0; j < atom.na; j++)
+        const Vec3i ext_bgrid = biggrid_info_->max_ext_bgrid_num(atom.Rcut);
+#ifdef _OPENMP
+        if (threaded && atom.na > 1)
         {
-            Vec3d fraction;
-            fraction.x = atom.taud[j].x * unitcell_info_->get_nbx();
-            fraction.y = atom.taud[j].y * unitcell_info_->get_nby();
-            fraction.z = atom.taud[j].z * unitcell_info_->get_nbz();
-            const Vec3i atom_bgrid_idx(
-                static_cast<int>(fraction.x), static_cast<int>(fraction.y), static_cast<int>(fraction.z));
-            const Vec3d delta(
-                fraction.x - atom_bgrid_idx.x, fraction.y - atom_bgrid_idx.y, fraction.z - atom_bgrid_idx.z);
-            const Vec3d tau_in_biggrid = biggrid_info_->get_cartesian_coord(delta);
-
-            const Vec3i ucell_idx_atom = unitcell_info_->get_unitcell_idx(atom_bgrid_idx);
-            std::map<ModuleBase::Vector3<int>, ModuleGint::GintAtom>& r_to_atom = atoms_[iat];
-
-            for (int bgrid_x = atom_bgrid_idx.x - ext_bgrid.x; bgrid_x <= atom_bgrid_idx.x + ext_bgrid.x; bgrid_x++)
+            // One map and hit list per atom. Map nodes keep their addresses.
+            std::vector<Hits> pending(atom.na);
+            std::exception_ptr error;
+#pragma omp parallel for schedule(dynamic, 1)
+            for (int j = 0; j < atom.na; ++j)
             {
-                for (int bgrid_y = atom_bgrid_idx.y - ext_bgrid.y; bgrid_y <= atom_bgrid_idx.y + ext_bgrid.y; bgrid_y++)
+                try
                 {
-                    for (int bgrid_z = atom_bgrid_idx.z - ext_bgrid.z; bgrid_z <= atom_bgrid_idx.z + ext_bgrid.z;
-                        bgrid_z++)
+                    locate_atom_(i, j, first + j, atom, orb, ext_bgrid, &pending[j]);
+                }
+                catch (...)
+                {
+#pragma omp critical(gint_locate_atom_error)
                     {
-                        // get the extended biggrid idx of the affected biggrid
-                        const Vec3i ext_bgrid_idx(bgrid_x, bgrid_y, bgrid_z);
-                        const Vec3i norm_bgrid_idx = unitcell_info_->map_ext_idx_to_ucell(ext_bgrid_idx);
-                        if (localcell_info_->is_bgrid_in_lcell(norm_bgrid_idx) == false)
+                        if (!error)
                         {
-                            continue;
-                        }
-                        const int bgrid_local_idx = localcell_info_->get_bgrid_local_idx_1D(norm_bgrid_idx);
-                        // get the unitcell idx of the big grid
-                        const Vec3i ucell_idx_bgrid = unitcell_info_->get_unitcell_idx(ext_bgrid_idx);
-
-                        // Folding the grid into cell zero shifts the atom image by the same lattice translation.
-                        const Vec3i ucell_idx_rel = ucell_idx_atom - ucell_idx_bgrid;
-                        std::map<ModuleBase::Vector3<int>, ModuleGint::GintAtom>::iterator it = r_to_atom.find(ucell_idx_rel);
-                        // if the gint_atom is not in the map,
-                        // it means this is the first time we find this atom may affect some biggrids,
-                        // add it to the r_to_atom map
-                        if (it == r_to_atom.end())
-                        {
-                            Vec3i ext_atom_bgrid_idx(
-                                atom_bgrid_idx.x - ucell_idx_bgrid.x * unitcell_info_->get_nbx(),
-                                atom_bgrid_idx.y - ucell_idx_bgrid.y * unitcell_info_->get_nby(),
-                                atom_bgrid_idx.z - ucell_idx_bgrid.z * unitcell_info_->get_nbz());
-                            assert(unitcell_info_->get_unitcell_idx(ext_atom_bgrid_idx) == ucell_idx_rel);
-                            r_to_atom.insert(
-                                std::make_pair(
-                                    ucell_idx_rel, GintAtom(
-                                                       &atom, i, j, iat, ext_atom_bgrid_idx, ucell_idx_rel,
-                                                       tau_in_biggrid, orb, ucell_)));
-                        }
-                        if (biggrids_[bgrid_local_idx]->is_atom_on_bgrid(&r_to_atom.at(ucell_idx_rel)))
-                        {
-                            biggrids_[bgrid_local_idx]->add_atom(&r_to_atom.at(ucell_idx_rel));
-                            is_atom_in_proc_[iat] = true;
+                            error = std::current_exception();
                         }
                     }
                 }
             }
-            iat++;
+            if (error)
+            {
+                std::rethrow_exception(error);
+            }
+            // Replay type, atom, then x/y/z order. Also keep vector<bool>
+            // writes serial because unrelated bits may share a storage word.
+            for (int j = 0; j < atom.na; ++j)
+            {
+                for (const std::pair<int, const GintAtom *> &hit : pending[j])
+                {
+                    biggrids_[hit.first]->add_atom(hit.second);
+                }
+                is_atom_in_proc_[first + j] = !pending[j].empty();
+            }
         }
+        else
+#endif
+        {
+            for (int j = 0; j < atom.na; ++j)
+            {
+                locate_atom_(i, j, first + j, atom, orb, ext_bgrid, nullptr);
+            }
+        }
+        first += atom.na;
     }
     ModuleBase::timer::end("GintInfo", "init_atoms");
 }
@@ -212,6 +301,30 @@ void GintInfo::init_trace_lo_(const UnitCell &ucell, const int nspin)
 
 void GintInfo::init_ijr_info_(const UnitCell &ucell, Grid_Driver &gd)
 {
+    // Partitioned CPU grids can own many atoms without ever using all
+    // their pair images together. Only narrow the grid-local matrix, never
+    // the Hamiltonian or density matrix owned by the electronic solver.
+    std::unique_ptr<GridSupport> support;
+    const bool partitioned = get_bgrids_num() < unitcell_info_->get_bgrids_num();
+    if (partitioned && !gamma_only_ && !use_gpu_)
+    {
+        try
+        {
+            support.reset(new GridSupport(ucell.nat));
+            for (int block = 0; block < get_bgrids_num(); ++block)
+            {
+                for (const GintAtom *atom : biggrids_[block]->get_atoms())
+                {
+                    support->add(atom->get_iat(), atom->get_R(), block);
+                }
+            }
+        }
+        catch (const std::bad_alloc &)
+        {
+            support.reset();
+        }
+    }
+
     HContainer<double> hr_gint_local(ucell.nat);
     // prepare the row_index and col_index for construct AtomPairs, they are
     // same, name as orb_index
@@ -228,7 +341,7 @@ void GintInfo::init_ijr_info_(const UnitCell &ucell, Grid_Driver &gd)
         const Atom *atom1 = &(ucell.atoms[T1]);
         for (int I1 = 0; I1 < atom1->na; ++I1)
         {
-            const ModuleBase::Vector3<double>& tau1 = atom1->tau[I1];
+            const ModuleBase::Vector3<double> &tau1 = atom1->tau[I1];
             const int iat1 = ucell.itia2iat(T1, I1);
             // whether this atom is in this processor.
             if (this->is_atom_in_proc_[iat1])
@@ -262,7 +375,11 @@ void GintInfo::init_ijr_info_(const UnitCell &ucell, Grid_Driver &gd)
                         if (distance < rcut - 1.0e-15)
                         {
                             // calculate R index
-                            const ModuleBase::Vector3<int>& R_index = gd.getBox(ad);
+                            const ModuleBase::Vector3<int> &R_index = gd.getBox(ad);
+                            if (support && !support->shares_block(iat1, iat2, R_index))
+                            {
+                                continue;
+                            }
                             // insert this atom-pair into this->hr_gint
                             hamilt::AtomPair<double> tmp_atom_pair(
                                 iat1, iat2, R_index.x, R_index.y, R_index.z, orb_index.data(), orb_index.data(),

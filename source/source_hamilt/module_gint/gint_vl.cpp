@@ -4,6 +4,7 @@
 #include "gint_helper.h"
 #include "gint_vl.h"
 #include "phi_operator.h"
+#include "scalar_grid.h"
 
 namespace ModuleGint
 {
@@ -57,6 +58,16 @@ void Gint_vl::cal_gint_impl_()
     // catastrophic precision loss in the global reduction.
     HContainer<double> hr_gint = gint_info_->get_hr<double>();
     std::vector<Real> vr_eff_buffer;
+    if (gint_info_->get_exec_precision() == GintPrecision::fp64)
+    {
+        const ScalarGrid *plan = gint_info_->scalar_grid(hr_gint);
+        if (plan && plan->potential(&vr_eff_, dr3_, &hr_gint, 1))
+        {
+            compose_hr_gint(hr_gint);
+            hr_gint_to_hR(hr_gint, *hR_);
+            return;
+        }
+    }
     const Real *vr_eff = get_vr_eff_data_(vr_eff_, gint_info_->get_local_mgrid_num(), vr_eff_buffer);
 
 #pragma omp parallel

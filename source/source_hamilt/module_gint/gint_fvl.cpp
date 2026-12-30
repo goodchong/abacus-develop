@@ -27,6 +27,7 @@ void Gint_fvl::init_dm_gint_()
 
 void Gint_fvl::cal_fvl_svl_()
 {
+    const bool fuse = isforce_ && isstress_;
 #pragma omp parallel
     {
         PhiOperator phi_op;
@@ -69,6 +70,12 @@ void Gint_fvl::cal_fvl_svl_()
             {
                 phi_op.phi_mul_vldr3(vr_eff_[is], dr3_, phi.data(), phi_vldr3.data());
                 phi_op.phi_mul_dm(phi_vldr3.data(), dm_gint_vec_[is], false, phi_vldr3_dm.data());
+                if (fuse)
+                {
+                    phi_op.force_and_stress(
+                        phi_vldr3_dm.data(), dphi_x.data(), dphi_y.data(), dphi_z.data(), *fvl_thread, *svl_thread);
+                    continue;
+                }
                 if (isforce_)
                 {
                     phi_op.phi_dot_dphi(phi_vldr3_dm.data(), dphi_x.data(), dphi_y.data(), dphi_z.data(), fvl_thread);

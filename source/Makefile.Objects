@@ -402,6 +402,8 @@ OBJS_GINT=batch_biggrid.o\
       gint.o\
       localcell_info.o\
       phi_operator.o\
+      phi_operator_fs.o\
+      scalar_grid.o\
       set_ddphi.o\
       unitcell_info.o\
 

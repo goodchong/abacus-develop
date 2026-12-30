@@ -98,11 +98,15 @@ Vec3d BigGrid::get_bgrid_atom_rcoord(const GintAtom *atom) const
 
 bool BigGrid::is_atom_on_bgrid(const GintAtom *atom) const
 {
-    std::vector<Vec3d> coords;
-    this->set_atom_relative_coords(atom, coords);
-    for (const ModuleBase::Vector3<double>& dist : coords)
+    // Test in the same order and precision as set_atom_relative_coords.
+    // Coverage only needs the first hit, not a coordinate array.
+    const Vec3d center = get_bgrid_atom_rcoord(atom);
+    const double radius = atom->get_rcut();
+    const int rows = biggrid_info_->get_mgrids_num();
+    for (int i = 0; i < rows; ++i)
     {
-        if (dist.norm() <= atom->get_rcut())
+        const Vec3d dist = biggrid_info_->get_mgrid_coord(i) - center;
+        if (dist.norm() <= radius)
         {
             return true;
         }

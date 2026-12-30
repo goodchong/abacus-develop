@@ -190,6 +190,10 @@ void ESolver_KS_LCAO<TK, TR>::before_scf(UnitCell &ucell, const int istep, const
     gint_info_.reset(new ModuleGint::GintInfo(
         grid, log, orb_.Phi, ucell, this->gd, inp.nspin, gamma_only, PARAM.globalv.domag,
         inp.device == "gpu", inp.nstream));
+    if (inp.esolver_type == "ksdft" || inp.esolver_type == "tddft")
+    {
+        gint_info_->enable_scalar_grid();
+    }
     ModuleGint::Gint::set_gint_info(gint_info_.get());
 
     // 5) For each atom, record the adjacent atoms in different cells
@@ -202,19 +206,13 @@ void ESolver_KS_LCAO<TK, TR>::before_scf(UnitCell &ucell, const int istep, const
 
     // 6) initialize the Hamiltonian operators
     // Rebuild the Hamiltonian on each call to before_scf.
-    if (this->p_hamilt != nullptr)
-    {
-        delete this->p_hamilt;
-        this->p_hamilt = nullptr;
-    }
-    if (this->p_hamilt == nullptr)
-    {
-        const bool load_exx_flag = this->exx_nao.need_load_hexx(*this->inp_);
-        this->p_hamilt = new hamilt::HamiltLCAO<TK, TR>(
-            ucell, this->gd, &this->pv, *(this->basis_index_), this->pv.para_2d(), this->pelec->pot, this->kv,
-            two_center_bundle_, orb_, this->dmat.dm, this->dftu_.get(), this->deepks, istep, exx_nao, this->exx_info_,
-            *this->inp_, load_exx_flag, this->get_td_info());
-    }
+    delete this->p_hamilt;
+    this->p_hamilt = nullptr;
+    const bool load_exx_flag = this->exx_nao.need_load_hexx(*this->inp_);
+    this->p_hamilt = new hamilt::HamiltLCAO<TK, TR>(
+        ucell, this->gd, &this->pv, *(this->basis_index_), this->pv.para_2d(), this->pelec->pot, this->kv,
+        two_center_bundle_, orb_, this->dmat.dm, this->dftu_.get(), this->deepks, istep, exx_nao, this->exx_info_,
+        *this->inp_, load_exx_flag, this->get_td_info());
 
     // 7) for each ionic step, the overlap <phi|alpha> must be rebuilt
     // since it depends on ionic positions.

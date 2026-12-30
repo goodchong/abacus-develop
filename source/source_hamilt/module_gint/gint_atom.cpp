@@ -170,44 +170,32 @@ void GintAtom::set_phi_dphi(
             const double x12 = x1 * x2 / 6;
             const double x03 = x0 * x3 / 2;
 
-            double tmp, dtmp;
-            for (int iw = 0; iw < atom_->nw; ++iw)
+            // The force interpolates both f and df per (L, N) radial shell.
+            for (const RadialBlock &shell : radial_blocks_)
             {
-                // this is a new 'l', we need 1D orbital wave
-                // function from interpolation method.
-                if (atom_->iw2_new[iw])
+                const int l = atom_->iw2l[shell.begin_iw];
+                const double *psi_u = shell.psi_uniform;
+                const double *dpsi_u = shell.dpsi_uniform;
+                const double f = x12 * (psi_u[ip] * x3 + psi_u[ip + 3] * x0)
+                                 + x03 * (psi_u[ip + 1] * x2 - psi_u[ip + 2] * x1);
+                const double df = x12 * (dpsi_u[ip] * x3 + dpsi_u[ip + 3] * x0)
+                                  + x03 * (dpsi_u[ip + 1] * x2 - dpsi_u[ip + 2] * x1);
+                const double power = pow_int(dist, l);
+                const double scale = f / power;
+                const double radial = (df - f * l / dist) / power;
+                for (int m = 0; m < shell.size; ++m)
                 {
-                    const double* psi_uniform = p_psi_uniform_[iw];
-                    const double* dpsi_uniform = p_dpsi_uniform_[iw];
-                    // use Polynomia Interpolation method to get the
-                    // wave functions
-
-                    tmp = x12 * (psi_uniform[ip] * x3 + psi_uniform[ip + 3] * x0) +
-                          x03 * (psi_uniform[ip + 1] * x2 - psi_uniform[ip + 2] * x1);
-
-                    dtmp = x12 * (dpsi_uniform[ip] * x3 + dpsi_uniform[ip + 3] * x0) +
-                           x03 * (dpsi_uniform[ip + 1] * x2 - dpsi_uniform[ip + 2] * x1);
-                } // new l is used.
-
-                // get the 'l' of this localized wave function
-                const int ll = atom_->iw2l[iw];
-                const int idx_lm = atom_->iw2_ylm[iw];
-
-                const double rl = pow_int(dist, ll);
-                const double tmprl = tmp / rl;
-
-                // 3D wave functions
-                if (phi != nullptr)
-                {
-                    phi[im * stride + iw] = tmprl * rly[idx_lm];
+                    const int lm = shell.ylm_begin + m;
+                    const int idx = im * stride + shell.begin_iw + m;
+                    const double dr = radial * rly[lm] / dist;
+                    if (phi)
+                    {
+                        phi[idx] = scale * rly[lm];
+                    }
+                    dphi_x[idx] = dr * coord.x + scale * grly[3 * lm];
+                    dphi_y[idx] = dr * coord.y + scale * grly[3 * lm + 1];
+                    dphi_z[idx] = dr * coord.z + scale * grly[3 * lm + 2];
                 }
-
-                // derivative of wave functions with respect to atom positions.
-                const double tmpdphi_rly = (dtmp - tmp * ll / dist) / rl * rly[idx_lm] / dist;
-
-                dphi_x[im * stride + iw] = tmpdphi_rly * coord.x + tmprl * grly[idx_lm * 3];
-                dphi_y[im * stride + iw] = tmpdphi_rly * coord.y + tmprl * grly[idx_lm * 3 + 1];
-                dphi_z[im * stride + iw] = tmpdphi_rly * coord.z + tmprl * grly[idx_lm * 3 + 2];
             }
         }
     }

@@ -23,6 +23,8 @@
 namespace ModuleGint
 {
 
+class ScalarGrid;
+
 class GintInfo
 {
   public:
@@ -57,6 +59,20 @@ class GintInfo
         return info;
     }
 
+    static GintInfo *make_test_instance_ptr(
+        const UnitCell &ucell,
+        std::vector<int> ijr_info,
+        int nspin,
+        bool domag)
+    {
+        GintInfo *info = new GintInfo();
+        info->ucell_ = &ucell;
+        info->ijr_info_ = std::move(ijr_info);
+        info->nspin_ = nspin;
+        info->domag_ = domag;
+        return info;
+    }
+
     // getter functions
     const std::vector<std::shared_ptr<BigGrid>> &get_biggrids() { return biggrids_; }
     int get_bgrids_num() const { return static_cast<int>(biggrids_.size()); }
@@ -72,6 +88,8 @@ class GintInfo
     bool get_domag() const { return domag_; }
     const GintSlabLayout &layout() const { return *slab_layout_; }
     bool use_gpu() const { return use_gpu_; }
+    void enable_scalar_grid();
+    const ScalarGrid *scalar_grid(const HContainer<double> &bank);
     void set_exec_precision(const GintPrecision precision) { exec_precision_ = precision; }
 
     //=========================================
@@ -92,9 +110,19 @@ class GintInfo
 
   private:
     GintInfo() = default;
+    std::shared_ptr<ScalarGrid> scalar_;
+    bool plan_pending_ = false;
 
     // initialize the atoms
     void init_atoms_(int ntype, const Atom *atoms, const Numerical_Orbital *Phi);
+    void locate_atom_(
+        int type_idx,
+        int atom_idx,
+        int global_iat,
+        const Atom &atom,
+        const Numerical_Orbital *orb,
+        const Vec3i &ext_bgrid,
+        std::vector<std::pair<int, const GintAtom *>> *hits);
 
     // initialize trace_lo_ and lgd_
     void init_trace_lo_(const UnitCell &ucell, const int nspin);

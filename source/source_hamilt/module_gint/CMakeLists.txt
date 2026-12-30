@@ -24,6 +24,8 @@ if(ENABLE_LCAO)
     gint_dvlocal.cpp
     localcell_info.cpp
     phi_operator.cpp
+    phi_operator_fs.cpp
+    scalar_grid.cpp
     set_ddphi.cpp
     unitcell_info.cpp
     gint_common.cpp
